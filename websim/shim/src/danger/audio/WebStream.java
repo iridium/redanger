@@ -22,7 +22,18 @@ public class WebStream extends Stream {
     static native void play(int id, int offsetMs, boolean loop);
     static native void halt(int id, boolean pause);
     static native void setGain(int id, int volume);
+    /** playback speed in thousandths: 1000 is as recorded */
+    static native void setSpeed(int id, int milli);
+    /** how many times a repeating stream is played in all; 0 is until stopped */
+    static native void setTimes(int id, int times);
     static native void free(int id);
+
+    /** Passes on the repeat count: 2 to 32766 is that many plays, anything else is until stopped. */
+    static boolean repeats(int id, boolean looping, int count) {
+        setTimes(id, count > 1 && count < 32767 ? count : 0);
+        return looping;
+    }
+
     /** {playing, done, positionMs, lengthMs} */
     static native int[] state(int id);
 
@@ -38,7 +49,7 @@ public class WebStream extends Stream {
         if (!loaded) return false;
         paused = false;
         doneFired = false;
-        play(id, offsetMs, looping || loops > 1);
+        play(id, offsetMs, repeats(id, looping, loops));
         return true;
     }
 
@@ -49,7 +60,7 @@ public class WebStream extends Stream {
     }
 
     public void pause() { paused = true; halt(id, true); }
-    public void resume() { if (paused) { paused = false; play(id, -1, looping); } }
+    public void resume() { if (paused) { paused = false; play(id, -1, repeats(id, looping, loops)); } }
     public boolean isPaused() { return paused; }
 
     public boolean isPlaying() { return state(id)[0] != 0; }
@@ -70,9 +81,9 @@ public class WebStream extends Stream {
 
     public void setLoopingEnabled(boolean on) { looping = on; }
     public boolean isLoopingEnabled() { return looping; }
-    public void setLoops(int n) { loops = n; looping = n != 1; }
+    public void setLoops(int n) { loops = n; looping = n > 1 || n < 0; }
     public int getLoops() { return loops; }
-    public void setLoopCount(int n) { setLoops(n); }
+    public void setLoopCount(int n) { loops = n; } // only counts once looping is enabled
     public int getLoopCount() { return loops; }
 
     public void setVolume(int v) { volume = v; setGain(id, v); }
@@ -80,7 +91,7 @@ public class WebStream extends Stream {
 
     public int getMillisecondLength() { return state(id)[3]; }
     public int getMillisecondPosition() { return state(id)[2]; }
-    public void setMillisecondPosition(int ms) { if (isPlaying()) play(id, ms, looping); }
+    public void setMillisecondPosition(int ms) { if (isPlaying()) play(id, ms, repeats(id, looping, loops)); }
     public int getMicrosecondLength() { return getMillisecondLength() * 1000; }
     public int getMicrosecondPosition() { return getMillisecondPosition() * 1000; }
     public void setMicrosecondPosition(int us) { setMillisecondPosition(us / 1000); }

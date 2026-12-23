@@ -23,6 +23,19 @@ npm run build     # static site in dist/ (~210 MB, ~390 files, none over 8 MB)
   SMS stack starts and Text Messaging can load its inbox.
 - Class of '09 is preinstalled: `public/vendor/apps/classof09.jar` plus the SD card
   (`public/vendor/card/`), read lazily in chunks.
+- So is Bob's Journey: To The Center Of The Earth (`public/vendor/apps/bob2.jar`).
+  `tools/bob2.mjs` lifts it out of the SDK 4.4 simulator, where it is a built-in app: its classes
+  run unchanged on 3.4. It is made for a 320 × 240 screen, so `shim/bob2/` gives it one while it
+  is in front. Each app jar carries its bundle as
+  `/application.dat`; the VM hands DangerOS all of them as one stream.
+- And the first Bob (`public/vendor/apps/bob.jar`), translated from its device bundle
+  (`references/apps/bob/`).
+- Sound: browsers play neither MIDI nor ADPCM WAVs, so `src/synth.js` turns them into plain WAV,
+  MIDI with the simulator's own instrument bank (`dangerBank.dls`). That covers system sounds,
+  ringtones and games (`shim/src/danger/audio/WebSound.java`, `WebSequence.java`); notes an app
+  plays live are silent. RMF (Beatnik's song format, used by Bob) is unpacked to its MIDI file and
+  instruments first. The boot log's `SIM AUDIO FAILED` is the original Java
+  sound setup giving up, and can be ignored.
 - Headless: `npm run boot` boots in Node and writes `screen.png` (env `SECS`, `KEYS`,
   `TRACE`, `DEBUG_NPE`); `npm test` runs `tools/test/Hello.java` (build its jar with javac 8).
 - The SD card and `rt.jar` are published as 1 MiB chunk files (`movies.c9p.0`, `.1`, …; see
@@ -50,7 +63,8 @@ Browsers block sound until the first click or key press in the page; anything al
 then starts where it would be by now.
 
 `?autostart` boots straight into Class of '09 instead of the launcher (`?autostart=classof09`
-is the same; any other value is taken as a bundle name, e.g. `?autostart=apps.kbrowser`).
+is the same, `?autostart=bob` is Bob and `?autostart=bob2` Bob's Journey; any other value is taken as a bundle name,
+e.g. `?autostart=apps.kbrowser`).
 It combines with compact: `?compact&autostart`.
 
 `?defer` loads nothing but the page and the device photo until the first click or key press

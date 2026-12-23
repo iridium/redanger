@@ -134,11 +134,14 @@ const logEl = document.getElementById("log");
 const params = new URLSearchParams(location.search);
 const flag = (name) => params.has(name) && !/^(0|false|no)$/i.test(params.get(name));
 // ?autostart boots straight into an app instead of the launcher: bare, "true" or "classof09"
-// mean Class of '09; anything else is a bundle name (e.g. ?autostart=apps.kbrowser).
+// mean Class of '09, "bob" Bob, "bob2" Bob's Journey; anything else is a bundle name (e.g.
+// ?autostart=apps.kbrowser).
 const APP_ALIASES = {
   "": "com.redanger.classof09",
   true: "com.redanger.classof09",
   classof09: "com.redanger.classof09",
+  bob: "com.danger.bob",
+  bob2: "apps.bob2",
 };
 const autostart = params.get("autostart");
 const autoboot = flag("autostart") ? (APP_ALIASES[autostart] ?? autostart) : null;
@@ -180,6 +183,9 @@ function onWorkerMessage(e) {
     if (!image || image.width !== m.width || image.height !== m.height) {
       canvas.width = m.width;
       canvas.height = m.height;
+      // Hard pixels suit the device's own 240x160; a bigger screen may be shown smaller than it
+      // is, where they would drop whole rows.
+      canvas.style.imageRendering = m.width > 240 ? "auto" : "";
       image = ctx.createImageData(m.width, m.height);
     }
     const d = image.data,
@@ -209,7 +215,7 @@ function onWorkerMessage(e) {
 // DangerOS audio streams (MP3 etc.), decoded and played with Web Audio.
 let actx = null,
   master = null;
-const streams = new Map(); // id -> {buffer, pending, src, gain}
+const streams = new Map(); // id -> {buffer, pending, src, silent, gain, speed, part}
 // Volume: the slider's 0–100 is squared into gain, which sounds closer to even steps.
 const volume = document.getElementById("volume");
 try {
@@ -234,8 +240,7 @@ const unlock = () => {
   ctxNow()
     .resume()
     .then(() => {
-      for (const [id, s] of streams)
-        if (s.silent) startSrc(id, s, performance.now() - s.silent.at, s.silent.loop);
+      for (const [id, s] of streams) if (s.silent) startSrc(id, s, silentPos(s), s.silent.loop);
     });
 };
 document.addEventListener("pointerdown", unlock, true);
@@ -250,6 +255,13 @@ volume.addEventListener("input", () => {
 window.websimAudio = { streams, context: () => actx }; // for debugging from devtools
 const audioEvent = (id, event, extra = {}) =>
   worker?.postMessage({ type: "audio-event", id, event, ...extra });
+// Position in ms of the recording of a stream that is only keeping time.
+const silentPos = (s) => {
+  const ms = (performance.now() - s.silent.at) * s.speed;
+  if (!s.part || ms < s.part[1] * 1000) return ms;
+  const [from, to] = s.part.map((secs) => secs * 1000);
+  return from + ((ms - to) % (to - from));
+};
 const stopSrc = (s) => {
   if (s.silent) {
     clearTimeout(s.silent.timer);
@@ -268,14 +280,16 @@ const startSrc = (id, s, offsetMs, loop) => {
     // no sound yet: report it playing and ended on time so the game carries on
     const lenMs = Math.round(s.buffer.duration * 1000);
     const off = Math.max(0, offsetMs) % Math.max(1, lenMs);
-    const silent = { at: performance.now() - off, loop, timer: 0 };
-    if (!loop)
+    if (s.part) loop = true;
+    const leftMs = (lenMs * (loop && s.times ? s.times : 1) - off) / s.speed;
+    const silent = { at: performance.now() - off / s.speed, loop, timer: 0 };
+    if (!s.part && (!loop || s.times))
       silent.timer = setTimeout(() => {
         if (s.silent === silent) {
           s.silent = null;
           audioEvent(id, "ended");
         }
-      }, lenMs - off);
+      }, leftMs);
     s.silent = silent;
     audioEvent(id, "playing", { lenMs, offsetMs: off });
     return;
@@ -283,6 +297,12 @@ const startSrc = (id, s, offsetMs, loop) => {
   const src = actx.createBufferSource();
   src.buffer = s.buffer;
   src.loop = loop;
+  if (s.part) {
+    // music that repeats a part of itself until stopped, however the app starts it
+    src.loop = true;
+    [src.loopStart, src.loopEnd] = s.part;
+  }
+  src.playbackRate.value = s.speed;
   src.connect(s.gain);
   src.onended = () => {
     if (s.src === src) {
@@ -293,6 +313,8 @@ const startSrc = (id, s, offsetMs, loop) => {
   const lenMs = Math.round(s.buffer.duration * 1000);
   const off = Math.max(0, offsetMs) % Math.max(1, lenMs);
   src.start(0, off / 1000);
+  if (loop && s.times && !s.part)
+    src.stop(actx.currentTime + (s.buffer.duration * s.times - off / 1000) / s.speed);
   s.src = src;
   audioEvent(id, "playing", { lenMs, offsetMs: off });
 };
@@ -301,7 +323,18 @@ const audioMessage = (m) => {
   let s = streams.get(m.id);
   if (m.op === "load") {
     if (s) stopSrc(s);
-    s = { buffer: null, pending: null, src: null, silent: null, gain: ctx.createGain() };
+    const speed = s ? s.speed : 1;
+    if (s) s.gain.disconnect();
+    s = {
+      buffer: null,
+      pending: null,
+      src: null,
+      silent: null,
+      gain: ctx.createGain(),
+      speed,
+      times: 0,
+      part: m.part || null, // [start, end] in seconds, see synth.js
+    };
     s.gain.connect(master);
     streams.set(m.id, s);
     ctx.decodeAudioData(m.data.buffer).then(
@@ -318,6 +351,7 @@ const audioMessage = (m) => {
   } else if (!s) {
     return;
   } else if (m.op === "play") {
+    s.times = m.times || 0;
     if (s.buffer) startSrc(m.id, s, m.offsetMs, m.loop);
     else s.pending = [m.offsetMs, m.loop];
   } else if (m.op === "stop") {
@@ -325,6 +359,15 @@ const audioMessage = (m) => {
     stopSrc(s);
   } else if (m.op === "volume") {
     s.gain.gain.value = Math.max(0, Math.min(1, m.volume / 100));
+  } else if (m.op === "speed") {
+    if (s.silent) {
+      const at = silentPos(s);
+      s.speed = m.speed;
+      startSrc(m.id, s, at, s.silent.loop);
+    } else {
+      s.speed = m.speed;
+      if (s.src) s.src.playbackRate.value = m.speed;
+    }
   } else if (m.op === "free") {
     s.pending = null;
     stopSrc(s);

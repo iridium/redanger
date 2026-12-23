@@ -3,6 +3,7 @@
 
 import { BLOCK, JObject } from "./jvm/jvm.js";
 import { inflate, Incomplete } from "./jvm/inflate.js";
+import { parseDls, toPlayable } from "./synth.js";
 
 export function makeHost({ present = () => {}, decodeImage = null, audio = () => {} } = {}) {
   const keys = []; // pending {id, code, char, mods}
@@ -10,13 +11,78 @@ export function makeHost({ present = () => {}, decodeImage = null, audio = () =>
   let storesChanged = false; // a DataStore changed since websim.StoreSaver last looked
 
   // Web Audio streams, played by the page. The page reports back with host.audioEvent().
-  const streams = new Map(); // id -> {playing, done, startAt, offset, lenMs, loop}
+  // Offsets and lengths are in ms of the recording; `speed` is how fast it is played (1 = normal).
+  const streams = new Map(); // id -> {playing, done, startAt, offset, lenMs, loop, speed, auto}
   let nextStream = 1;
   const now = () => performance.now();
   const position = (s) => {
     if (!s.playing) return s.offset;
-    const p = Math.round(now() - s.startAt);
+    const p = Math.round((now() - s.startAt) * s.speed);
+    if (s.part) {
+      const [from, to] = s.part;
+      return p < to ? p : from + ((p - to) % (to - from));
+    }
     return s.lenMs ? (s.loop ? p % s.lenMs : Math.min(p, s.lenMs)) : p;
+  };
+  // Sounds created with autoDelete are never destroyed by the app. The last few that finished are
+  // kept (an app may still start one again), older ones are freed.
+  const spent = new Set();
+  const finished = (id, s) => {
+    if (!s.auto) return;
+    spent.delete(id);
+    spent.add(id);
+    for (const old of spent) {
+      if (spent.size <= 32) break;
+      spent.delete(old);
+      if (streams.get(old)?.playing) continue;
+      streams.delete(old);
+      audio({ op: "free", id: old });
+    }
+  };
+  // MIDI, RMF and ADPCM are turned into plain WAV here (synth.js). System sounds are loaded again each
+  // time they play, so recent results are kept.
+  let bank = null;
+  const rendered = new Map(); // content key -> {data: WAV bytes, loop}
+  let renderedSize = 0;
+  const playable = (vm, bytes) => {
+    let h = 0;
+    for (let i = 0; i < bytes.length; i++) h = (Math.imul(h, 31) + bytes[i]) | 0;
+    const key = bytes.length + ":" + h;
+    let out = rendered.get(key);
+    if (out) {
+      rendered.delete(key);
+      rendered.set(key, out);
+      return { data: out.data.slice(), loop: out.loop };
+    }
+    try {
+      out = toPlayable(
+        bytes,
+        () => (bank ??= parseDls(vm.findBytes("audio/bank/dangerBank.dls") || new Uint8Array(0))),
+      );
+    } catch (e) {
+      console.warn("[websim] can't play sound:", e);
+    }
+    if (!out) return null;
+    if (out.data === bytes) return { data: bytes.slice(), loop: null };
+    rendered.set(key, out);
+    renderedSize += out.data.length;
+    for (const [k, v] of rendered) {
+      if (renderedSize <= 24e6 || k === key) break;
+      rendered.delete(k);
+      renderedSize -= v.data.length;
+    }
+    return { data: out.data.slice(), loop: out.loop };
+  };
+  const newAudio = (t, cls, auto) => {
+    const vm = t.jvm;
+    const c = vm.loadClass(cls);
+    vm.ensureInitSync(t, c);
+    const o = new JObject(c);
+    const id = nextStream; // the constructor calls WebStream.create()
+    vm.invokeSync(t, c.methods.get("<init>()V"), [o]);
+    const s = streams.get(id);
+    if (s) s.auto = !!auto;
+    return o;
   };
   // Whole file from the VFS without keeping lazily mounted files in memory.
   const fileBytes = (vfs, path) => {
@@ -35,14 +101,16 @@ export function makeHost({ present = () => {}, decodeImage = null, audio = () =>
       if (!s) return;
       if (m.event === "playing") {
         s.lenMs = m.lenMs;
-        s.startAt = now() - m.offsetMs;
+        s.startAt = now() - m.offsetMs / s.speed;
       } else if (m.event === "ended") {
         s.offset = position(s);
         s.playing = false;
         s.done = true;
+        finished(m.id, s);
       } else if (m.event === "error") {
         s.playing = false;
         s.done = true;
+        finished(m.id, s);
       }
     },
     pushKey(id, code, ch, mods = 0) {
@@ -55,6 +123,7 @@ export function makeHost({ present = () => {}, decodeImage = null, audio = () =>
     },
   };
 
+  let deviceScreen = null; // the device's own screen size and pixels, once changed
   const backBuffer = (vm) => {
     const ss = vm.classes.get("danger/ui/SimScreen");
     const aw = ss && ss.statics.mAwtScreen;
@@ -62,6 +131,49 @@ export function makeHost({ present = () => {}, decodeImage = null, audio = () =>
   };
 
   const natives = {
+    // The device config's category_map puts apps in launcher folders ("class=category"). Bob is
+    // older than the folders, so its bundle doesn't ask for one.
+    "danger/system/Config.CATEGORY_MAP()[Ljava/lang/String;": (t) => {
+      const vm = t.jvm;
+      const map = vm.newArray("[Ljava/lang/String;", 1);
+      map.a[0] = vm.str("com.danger.bob.Bob=games");
+      return map;
+    },
+    // Bob's Journey needs a bigger screen than the device's (shim/bob2). Every pen is a copy of one
+    // made at boot that draws into the back buffer, so that image is resized in place.
+    "com/danger/bob2/BobQ.screen(II)I": (t, w, h) => {
+      const vm = t.jvm;
+      const screen = vm.need(t, "danger/ui/Screen").statics;
+      const img = backBuffer(vm);
+      deviceScreen ??= { w: img.width, h: img.height, pixels: img.pixels };
+      if (!w) ({ w, h } = deviceScreen);
+      screen.sWidth = w;
+      screen.sHeight = h;
+      if (img.width === w && img.height === h) return 0;
+      const device = w === deviceScreen.w && h === deviceScreen.h;
+      img.pixels = device ? deviceScreen.pixels : vm.newArray("[I", w * h);
+      if (!device) img.pixels.a.fill(0xff000000 | 0);
+      img.width = w;
+      img.height = h;
+      const pen = vm.classes.get("danger/ui/WindowManager")?.statics.sProtoPen; // the master pen
+      if (pen) {
+        const set = (o, cls, name, v) => (o[fieldKey(vm, cls, name)] = v);
+        for (const [name, v] of Object.entries({
+          mPenWidth: w,
+          mPenHeight: h,
+          l: 0,
+          t: 0,
+          r: w,
+          b: h,
+        }))
+          set(pen, "danger/ui/SimPen", name, v);
+        const g = pen[fieldKey(vm, "danger/ui/SimPen", "mGraphics")];
+        if (g)
+          for (const [name, v] of Object.entries({ cx0: 0, cy0: 0, cx1: w, cy1: h }))
+            set(g, "java/awt/Graphics", name, v);
+      }
+      return 0;
+    },
     "danger/ui/SimScreen.off2On()V": (t) => {
       const img = backBuffer(t.jvm);
       if (!img) return;
@@ -174,14 +286,17 @@ export function makeHost({ present = () => {}, decodeImage = null, audio = () =>
       };
       return BLOCK;
     },
-    "danger/audio/SimAudioManagerImpl.createStream(ZI)Ldanger/audio/Stream;": (t) => {
-      const vm = t.jvm;
-      const c = vm.loadClass("danger/audio/WebStream");
-      vm.ensureInitSync(t, c);
-      const o = new JObject(c);
-      vm.invokeSync(t, c.methods.get("<init>()V"), [o]);
-      return o;
-    },
+    "danger/audio/SimAudioManagerImpl.createStream(ZI)Ldanger/audio/Stream;": (t) =>
+      newAudio(t, "danger/audio/WebStream", false),
+    // The simulator plays these with javax.sound, and reports no audio hardware without it.
+    "danger/audio/SimAudioManagerImpl.createSound(ZI)Ldanger/audio/Sound;": (t, self, auto) =>
+      newAudio(t, "danger/audio/WebSound", auto),
+    "danger/audio/SimAudioManagerImpl.createSequence(ZI)Ldanger/audio/Sequence;": (t, self, auto) =>
+      newAudio(t, "danger/audio/WebSequence", auto),
+    "danger/audio/SimAudioManagerImpl.isBuiltIn()Z": () => 1,
+    "danger/audio/SimAudioManagerImpl.isActive()Z": () => 1,
+    "danger/audio/SimAudioManagerImpl.getMixerRate()I": () => 44100,
+    "danger/audio/SimAudioManagerImpl.getTime()I": () => (now() * 1000) | 0,
     // The simulator's codec check only knows MIDI/RMF/AIFF/WAV magic numbers, so every MP3 was
     // "unsupported". Devices report MP3 as type 9 (file-streamable); everything else goes through
     // the simulator's own table (SimAudioManagerImpl.sMimes) as before.
@@ -225,6 +340,10 @@ export function makeHost({ present = () => {}, decodeImage = null, audio = () =>
         offset: 0,
         lenMs: 0,
         loop: false,
+        speed: 1,
+        times: 0, // with loop: plays in all, 0 = until stopped
+        auto: false,
+        part: null, // [start, end] in ms of the part that repeats forever, for music with one
       });
       return id;
     },
@@ -235,11 +354,11 @@ export function makeHost({ present = () => {}, decodeImage = null, audio = () =>
       return 1;
     },
     "danger/audio/WebStream.loadBytes(I[B)Z": (t, id, b) => {
-      audio({
-        op: "load",
-        id,
-        data: new Uint8Array(b.a.buffer, b.a.byteOffset, b.a.length).slice(),
-      });
+      const sound = playable(t.jvm, new Uint8Array(b.a.buffer, b.a.byteOffset, b.a.length));
+      if (!sound) return 0;
+      const s = streams.get(id);
+      if (s) s.part = sound.loop && sound.loop.map((secs) => secs * 1000);
+      audio({ op: "load", id, data: sound.data, part: sound.loop });
       return 1;
     },
     "danger/audio/WebStream.play(IIZ)V": (t, id, offsetMs, loop) => {
@@ -250,10 +369,10 @@ export function makeHost({ present = () => {}, decodeImage = null, audio = () =>
         playing: true,
         done: false,
         offset: offsetMs,
-        startAt: now() - offsetMs,
+        startAt: now() - offsetMs / s.speed,
         loop: !!loop,
       });
-      audio({ op: "play", id, offsetMs, loop: !!loop });
+      audio({ op: "play", id, offsetMs, loop: !!loop, times: s.times });
     },
     "danger/audio/WebStream.halt(IZ)V": (t, id, pause) => {
       const s = streams.get(id);
@@ -263,12 +382,27 @@ export function makeHost({ present = () => {}, decodeImage = null, audio = () =>
       if (!pause) {
         s.done = true;
         s.offset = 0;
+        finished(id, s);
       }
       audio({ op: "stop", id });
     },
     "danger/audio/WebStream.setGain(II)V": (t, id, v) => audio({ op: "volume", id, volume: v }),
+    "danger/audio/WebStream.setTimes(II)V": (t, id, times) => {
+      const s = streams.get(id);
+      if (s) s.times = times;
+    },
+    "danger/audio/WebStream.setSpeed(II)V": (t, id, milli) => {
+      const s = streams.get(id);
+      const speed = Math.max(0.05, Math.min(16, milli / 1000));
+      if (!s || s.speed === speed) return;
+      const at = position(s);
+      s.speed = speed;
+      s.startAt = now() - at / speed;
+      audio({ op: "speed", id, speed });
+    },
     "danger/audio/WebStream.free(I)V": (t, id) => {
-      streams.delete(id);
+      if (!streams.delete(id)) return;
+      spent.delete(id);
       audio({ op: "free", id });
     },
     "danger/audio/WebStream.state(I)[I": (t, id) => {

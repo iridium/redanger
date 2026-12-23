@@ -19,6 +19,7 @@ const jars = [
   "public/vendor/rt.jar",
   "public/vendor/library.jar",
   "public/vendor/simulator.jar",
+  ...(process.env.APPS || "").split(",").filter(Boolean), // extra app jars, e.g. public/vendor/apps/bob2.jar
 ].map((p) => new Jar(new Uint8Array(readFileSync(p)), (b) => new Uint8Array(inflateRawSync(b))));
 const t0 = performance.now();
 const vm = createVM({
@@ -33,6 +34,7 @@ const vm = createVM({
     "danger.storage.root": "/state/removable0",
     "com.danger.flash.settings_file": "/state/FLASH.Settings.out",
     "com.danger.ATInterface.ModemPort": "1",
+    ...(process.env.AUTOBOOT ? { "com.danger.autoboot": process.env.AUTOBOOT } : {}),
   },
 });
 vm.debugNPE = !!process.env.DEBUG_NPE;

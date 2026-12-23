@@ -660,9 +660,23 @@ export function makeNatives(opts = {}) {
     const vm = vmOf(t);
     let name = vm.jsstr(n);
     if (name.startsWith("/")) name = name.slice(1);
-    const bytes = vm.findBytes(name);
+    // Every app jar brings its own /application.dat (its bundle record); DangerOS reads one
+    // stream of records, so hand it all of them end to end.
+    const bytes =
+      name === "application.dat" ? concat(vm.jars.map((j) => j.get(name))) : vm.findBytes(name);
     if (!bytes) return null;
     return newByteStream(t, bytes);
+  };
+  const concat = (list) => {
+    const parts = list.filter(Boolean);
+    if (parts.length < 2) return parts[0] || null;
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const p of parts) {
+      out.set(p, at);
+      at += p.length;
+    }
+    return out;
   };
   const newByteStream = (t, bytes) => {
     const vm = vmOf(t);

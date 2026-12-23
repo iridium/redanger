@@ -77,6 +77,7 @@
     position: absolute; left: calc(145 / 480 * 100%); top: calc(27.5 / 364 * 100%);
     width: calc(203 / 480 * 100%); height: calc(130.75 / 364 * 100%);
     image-rendering: pixelated; background: #000;
+    object-fit: contain; /* an app with another screen shape (Bob's Journey) keeps it */
   }
   /* ?defer: sits on the dark screen until the first click; same rect as #screen */
   .power-on {

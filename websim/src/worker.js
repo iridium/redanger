@@ -163,19 +163,24 @@ async function loadFiles(db) {
   });
 }
 
+const APPS = ["classof09", "bob", "bob2"]; // public/vendor/apps/*.jar
 let V = ""; // public/vendor/ URL, sent by the page
 let AUTOBOOT = null; // bundle to boot into instead of the launcher, sent by the page
 let pending = null; // latest frame waiting to be posted
 
 async function main() {
-  const [websim, pack, library, simulator, classof09, card, rt] = await Promise.all([
+  const [websim, pack, library, simulator, apps, card, rt] = await Promise.all([
     loadJar(V + "websim.jar"),
     fetchBytes(V + "rt-pack.dat")
       .then(gunzip)
       .then((b) => new Pack(b)),
     loadJar(V + "library.jar"),
     loadJar(V + "simulator.jar"),
-    loadJar(V + "apps/classof09.jar"), // preinstalled app: its /application.dat is the app bundle
+    // preinstalled apps: each jar's /application.dat is its app bundle. One that isn't there
+    // (tools/setup.sh only builds what it has the sources for) is left out.
+    Promise.all(APPS.map((a) => loadJar(V + "apps/" + a + ".jar").catch(() => null))).then((l) =>
+      l.filter(Boolean),
+    ),
     fetch(V + "card-manifest.json").then((r) => (r.ok ? r.json() : [])),
     fetch(V + "rt.json").then((r) => r.json()),
   ]);
@@ -215,7 +220,7 @@ async function main() {
     }
   };
   const vm = createVM({
-    jars: [websim, pack, library, simulator, classof09, new RemoteJar(V + "rt.jar", rt.size)],
+    jars: [websim, pack, library, simulator, ...apps, new RemoteJar(V + "rt.jar", rt.size)],
     natives,
     stdout: out,
     stderr: out,
